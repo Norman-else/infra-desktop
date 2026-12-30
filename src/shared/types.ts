@@ -122,6 +122,8 @@ export interface RadarDesktopApi {
   submitPassphrase(env: string, passphrase: string): Promise<void>;
   /** Start an MFA renewal for an already-running env */
   renew(env: string): Promise<void>;
+  /** Re-login / reconnect the active tool for an env without disconnecting it */
+  reconnectTool(env: string): Promise<void>;
   cancel(env: string): Promise<void>;
   disconnect(env: string): Promise<void>;
   retry(env: string): Promise<void>;

@@ -17,8 +17,8 @@ export interface ToolContext {
   vault?: { mcp: VaultMcpReady; config: VaultEnvConfig };
   /** The tool's state changed; push app state. */
   onChange(): void;
-  /** Ask the window to reload this tool's page. */
-  emit(event: 'reload-view'): void;
+  /** Ask the window to reload this tool's page, or tell the env its AWS credentials were rejected. */
+  emit(event: 'reload-view' | 'credentials-expired'): void;
 }
 
 /** A per-environment app shown in the window (Radar, Vault). */
@@ -30,4 +30,6 @@ export interface Tool {
   stop(): void;
   /** The environment's AWS credentials were renewed. */
   onCredentialsRenewed(): Promise<void>;
+  /** User-requested reconnect / re-login without disconnecting the environment. */
+  reconnect?(): Promise<void>;
 }

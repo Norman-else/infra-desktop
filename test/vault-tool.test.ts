@@ -1,5 +1,5 @@
 import { createServer, type Server } from 'node:net';
-import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -28,6 +28,7 @@ async function makeTool(extraEnv: Record<string, string>, port?: number, launche
   const vaultPort = port ?? (await freePort());
   const info: EnvInfo = { name: 'dev', label: 'DEV', color: '#1f8f4e', profile: 'dev', context: 'acme-dev', clusterName: 'acme-dev', port: 1, vaultPort };
   const steps: (string | undefined)[] = [];
+  const events: string[] = [];
   const ctx: ToolContext = {
     env: info,
     credentialEnv: () => ({ ...process.env, ...extraEnv }),
@@ -35,7 +36,7 @@ async function makeTool(extraEnv: Record<string, string>, port?: number, launche
     settings: {},
     binaries: {},
     onChange: () => steps.push(tool.state.step),
-    emit: () => {},
+    emit: (e) => events.push(e),
     vault: {
       mcp: launcher,
       config: { env: 'dev', addr: 'https://vault.internal.dev.example', header: 'h', role: 'r', region: 'us-west-2', port: vaultPort },
@@ -43,7 +44,7 @@ async function makeTool(extraEnv: Record<string, string>, port?: number, launche
   };
   const tool = new VaultTool(ctx);
   tools.push(tool);
-  return { tool, port: vaultPort, steps };
+  return { tool, port: vaultPort, steps, events };
 }
 
 const waitFor = async (cond: () => boolean, ms = 8000) => {
@@ -80,13 +81,78 @@ describe('VaultTool', () => {
     expect(tool.state.health).toEqual({ state: 'pending', text: 'Starting Vault' });
   });
 
-  it('renewal signs Vault in again', async () => {
+  it('renewal signs Vault in again and reloads the view when Vault was unauthenticated', async () => {
     const log = join(mkdtempSync(join(tmpdir(), 'vault-log-')), 'requests.log');
-    const { tool } = await makeTool({ FAKE_VAULT_STATE: 'unauthenticated', FAKE_VAULT_LOGIN_FIXES: '1', FAKE_VAULT_LOG: log });
+    const { tool, events } = await makeTool({ FAKE_VAULT_STATE: 'unauthenticated', FAKE_VAULT_LOGIN_FIXES: '1', FAKE_VAULT_LOG: log });
     await tool.start();
     await tool.onCredentialsRenewed();
     expect(existsSync(log) && readFileSync(log, 'utf8')).toContain('POST /api/login {"environment":"dev"}');
     expect(tool.state.health).toEqual({ state: 'ok', text: 'Vault signed in' });
+    expect(events).toEqual(['reload-view']);
+  });
+
+  it('re-checks health before renewal login, reloading the view if Vault had dropped since the last poll', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'vault-drop-'));
+    const [log, stateFile] = [join(dir, 'requests.log'), join(dir, 'state')];
+    writeFileSync(stateFile, 'authenticated');
+    const { tool, events } = await makeTool({ FAKE_VAULT_STATE_FILE: stateFile, FAKE_VAULT_LOGIN_FIXES: '1', FAKE_VAULT_LOG: log });
+    await tool.start();
+    expect(tool.state.health?.state).toBe('ok');
+    writeFileSync(stateFile, 'unauthenticated'); // Vault token expired after last poll
+    await tool.onCredentialsRenewed();
+    expect(tool.state.health).toEqual({ state: 'ok', text: 'Vault signed in' });
+    expect(events).toEqual(['reload-view']);
+  });
+
+  it('does not reload the view on silent renewal when Vault stayed authenticated', async () => {
+    const log = join(mkdtempSync(join(tmpdir(), 'vault-silent-')), 'requests.log');
+    const { tool, events } = await makeTool({ FAKE_VAULT_STATE: 'authenticated', FAKE_VAULT_LOGIN_FIXES: '1', FAKE_VAULT_LOG: log });
+    await tool.start();
+    expect(tool.state.health?.state).toBe('ok');
+    await tool.onCredentialsRenewed();
+    expect(readFileSync(log, 'utf8')).toContain('POST /api/login {"environment":"dev"}');
+    expect(tool.state.health?.state).toBe('ok');
+    expect(events).toEqual([]);
+  });
+
+  it('retries a transiently failing Vault login on renewal before reloading', async () => {
+    const log = join(mkdtempSync(join(tmpdir(), 'vault-retry-')), 'requests.log');
+    const { tool, events } = await makeTool({
+      FAKE_VAULT_STATE: 'unauthenticated',
+      FAKE_VAULT_LOGIN_FIXES: '1',
+      FAKE_VAULT_LOGIN_FAILS: '1',
+      FAKE_VAULT_LOGIN_ERROR: 'temporary network error',
+      FAKE_VAULT_LOG: log,
+    });
+    await tool.start();
+    await tool.onCredentialsRenewed();
+    const logins = readFileSync(log, 'utf8').split('\n').filter((l) => l.startsWith('POST /api/login'));
+    expect(logins.length).toBe(2);
+    expect(tool.state.health).toEqual({ state: 'ok', text: 'Vault signed in' });
+    expect(events).toEqual(['reload-view']);
+  }, 15_000);
+
+  it('reports failure immediately and emits credentials-expired when Vault login rejects expired AWS credentials', async () => {
+    const { tool, events } = await makeTool({
+      FAKE_VAULT_STATE: 'unauthenticated',
+      FAKE_VAULT_LOGIN_FAILS: '5',
+      FAKE_VAULT_LOGIN_ERROR: 'Failed to authenticate with DEV Vault: ExpiredToken: The security token included in the request is expired',
+    });
+    await tool.start();
+    await tool.onCredentialsRenewed();
+    expect(tool.state.health?.state).toBe('failed');
+    expect(tool.state.health?.detail).toContain('ExpiredToken');
+    expect(events).toEqual(['credentials-expired']);
+  });
+
+  it('explicit reconnect re-logs in and reloads the view even if health was already ok', async () => {
+    const log = join(mkdtempSync(join(tmpdir(), 'vault-reconn-')), 'requests.log');
+    const { tool, events } = await makeTool({ FAKE_VAULT_STATE: 'authenticated', FAKE_VAULT_LOGIN_FIXES: '1', FAKE_VAULT_LOG: log });
+    await tool.start();
+    await tool.reconnect();
+    expect(readFileSync(log, 'utf8')).toContain('POST /api/login {"environment":"dev"}');
+    expect(tool.state.health).toEqual({ state: 'ok', text: 'Vault signed in' });
+    expect(events).toEqual(['reload-view']);
   });
 
   it('restart waits for the stopped Vault to release its port', async () => {

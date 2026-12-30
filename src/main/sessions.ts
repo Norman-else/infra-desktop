@@ -106,7 +106,10 @@ class EnvSession {
       binaries: { radar: this.m.binaries.radar ? [this.m.binaries.radar] : undefined },
       vault: kind === 'vault' && this.m.vaultMcp?.ok ? { mcp: this.m.vaultMcp, config: { ...this.m.vaultConfig(this.state), peers: this.m.vaultPeers(this.state) } } : undefined,
       onChange: () => this.toolChanged(kind),
-      emit: (event) => this.m.emit(event, this.state.name, kind),
+      emit: (event) => {
+        if (event === 'credentials-expired') this.needRenewal();
+        else this.m.emit(event, this.state.name, kind);
+      },
     };
   }
 
@@ -188,6 +191,27 @@ class EnvSession {
     await this.ensureTool(kind);
   }
 
+  /** Re-login / reconnect a tool without disconnecting the env; prompts MFA if AWS credentials expired. */
+  async reconnectTool(kind: ToolKind): Promise<void> {
+    if (this.state.status !== 'ready') {
+      await this.connect();
+      return;
+    }
+    if (this.state.credsExpiresAt && this.state.credsExpiresAt <= Date.now()) {
+      this.renew();
+      return;
+    }
+    const tool = this.tools.get(kind);
+    if (!tool || tool.state.status === 'error' || tool.state.status === 'stopped') {
+      await this.retryTool(kind);
+      return;
+    }
+    if (tool.state.status !== 'ready') return;
+    if (tool.reconnect) await tool.reconnect();
+    else await tool.onCredentialsRenewed();
+    if (this.state.renewNeedsMfa && tool.state.health?.state !== 'ok') this.renew();
+  }
+
   private stopTools() {
     for (const t of this.tools.values()) t.stop();
     this.tools.clear();
@@ -247,7 +271,14 @@ class EnvSession {
         this.update({ status: 'ready', step: undefined, credsExpiresAt: expires, renewNeedsMfa: false, message: undefined });
         this.scheduleRenew(expires);
         if (firstCredentials) await this.ensureTool(this.m.activeTool);
-        else await Promise.all([...this.tools.values()].filter((t) => t.state.status === 'ready').map((t) => t.onCredentialsRenewed()));
+        else {
+          const ready = [...this.tools.values()].filter((t) => t.state.status === 'ready');
+          const activeFailed = this.tools.get(this.m.activeTool)?.state.status === 'error';
+          await Promise.all([
+            ...ready.map((t) => t.onCredentialsRenewed()),
+            ...(activeFailed ? [this.retryTool(this.m.activeTool)] : []),
+          ]);
+        }
         return;
       }
       case 'need-mfa':

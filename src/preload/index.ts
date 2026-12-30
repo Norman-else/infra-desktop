@@ -11,6 +11,7 @@ const api: RadarDesktopApi = {
   submitMfa: (env, code) => ipcRenderer.invoke('env:mfa', env, code),
   submitPassphrase: (env, pass) => ipcRenderer.invoke('env:passphrase', env, pass),
   renew: (env) => ipcRenderer.invoke('env:renew', env),
+  reconnectTool: (env) => ipcRenderer.invoke('tool:reconnect', env),
   cancel: (env) => ipcRenderer.invoke('env:cancel', env),
   disconnect: (env) => ipcRenderer.invoke('env:disconnect', env),
   retry: (env) => ipcRenderer.invoke('env:retry', env),

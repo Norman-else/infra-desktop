@@ -19,8 +19,9 @@ class FakeTool implements Tool {
   starts = 0;
   stops = 0;
   renewals = 0;
+  reconnects = 0;
   failNext = false;
-  constructor(readonly kind: ToolKind, private ctx: ToolContext) {}
+  constructor(readonly kind: ToolKind, readonly ctx: ToolContext) {}
   async start() {
     this.starts++;
     this.state = this.failNext ? { status: 'error', message: 'boom' } : { status: 'ready', url: `http://127.0.0.1:1/${this.kind}` };
@@ -33,6 +34,9 @@ class FakeTool implements Tool {
   }
   async onCredentialsRenewed() {
     this.renewals++;
+  }
+  async reconnect() {
+    this.reconnects++;
   }
 }
 
@@ -288,6 +292,87 @@ describe('Vault availability', () => {
   it('vault unavailable when vault-mcp is missing', async () => {
     const m = await setup(async () => ({ ok: false, reason: 'Vault needs uv. Install it from https://docs.astral.sh/uv/ and reload the config.' }));
     expect(m.availability('vault', 'dev')).toEqual({ available: false, reason: 'Vault needs uv. Install it from https://docs.astral.sh/uv/ and reload the config.' });
+    m.shutdown();
+  });
+});
+
+describe('EnvSession reconnect and credentials-expired recovery', () => {
+  const savedAwsConfig = process.env.AWS_CONFIG_FILE;
+  afterEach(() => {
+    process.env.AWS_CONFIG_FILE = savedAwsConfig;
+  });
+
+  async function setupReady() {
+    const dir = mkdtempSync(join(tmpdir(), 'sessions-reconn-'));
+    const arn = 'arn:aws:eks:us-west-2:222222222222:cluster/acme-dev';
+    writeFileSync(
+      join(dir, 'kubeconfig'),
+      YAML.stringify({
+        contexts: [{ name: 'acme-dev', context: { cluster: arn, user: arn } }],
+        clusters: [{ name: arn, cluster: { server: 'https://x.invalid' } }],
+        users: [{ name: arn, user: {} }],
+      }),
+    );
+    writeFileSync(join(dir, 'aws-config'), '[default]\nregion = us-west-2\n[profile dev]\nrole_arn = arn:aws:iam::222222222222:role/ops\n');
+    writeFileSync(join(dir, 'claude.json'), JSON.stringify({ mcpServers: { vault: { env: { VAULT_ADDR_DEV: 'https://vault.dev.example' } } } }));
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({ kubeconfig: join(dir, 'kubeconfig') }));
+    process.env.AWS_CONFIG_FILE = join(dir, 'aws-config');
+
+    const made: Record<string, FakeTool> = {};
+    const m = new EnvManager(
+      dir,
+      {
+        radar: (ctx) => (made[`radar:${ctx.env.name}`] = new FakeTool('radar', ctx)),
+        vault: (ctx) => (made[`vault:${ctx.env.name}`] = new FakeTool('vault', ctx)),
+      },
+      {
+        detectVault: async () => ({ ok: true, command: ['uvx'], env: {}, startTimeoutMs: 60_000, ref: 'v0.4.5' }),
+        claudeJsonPath: join(dir, 'claude.json'),
+      },
+    );
+    await m.init();
+    await m.vaultReady();
+    const s = m.session('dev');
+    // Simulate an already-authenticated env with valid credentials.
+    (s as unknown as { cred?: { uri: string; token: string } }).cred = m.credServer.register('dev');
+    s.state.status = 'ready';
+    s.state.credsExpiresAt = Date.now() + 3600_000;
+    m.active = 'dev';
+    m.activeTool = 'vault';
+    await s.ensureTool('vault');
+    return { m, s, made };
+  }
+
+  it('reconnectTool prompts for MFA without disconnecting when AWS credentials have expired', async () => {
+    const { m, s, made } = await setupReady();
+    s.state.credsExpiresAt = Date.now() - 1000;
+    await s.reconnectTool('vault');
+    expect(s.state.status).toBe('ready');
+    expect(s.state.prompt).toBe('mfa');
+    expect(made['vault:dev'].stops).toBe(0);
+    expect(made['vault:dev'].reconnects).toBe(0);
+    m.shutdown();
+  });
+
+  it('reconnectTool calls tool.reconnect when credentials are still valid', async () => {
+    const { m, s, made } = await setupReady();
+    await s.reconnectTool('vault');
+    expect(made['vault:dev'].reconnects).toBe(1);
+    expect(s.state.prompt).toBeUndefined();
+    m.shutdown();
+  });
+
+  it('credentials-expired event from a tool marks renewNeedsMfa and emits renew-needed', async () => {
+    const { m, s, made } = await setupReady();
+    const events: string[] = [];
+    m.on('renew-needed', (name: string) => events.push(name));
+    made['vault:dev'].ctx.emit('credentials-expired');
+    expect(s.state.renewNeedsMfa).toBe(true);
+    expect(events).toEqual(['dev']);
+    // Subsequent reconnect when Vault is still unhealthy opens MFA prompt directly.
+    made['vault:dev'].state.health = { state: 'failed', text: 'Vault sign-in failed' };
+    await s.reconnectTool('vault');
+    expect(s.state.prompt).toBe('mfa');
     m.shutdown();
   });
 });

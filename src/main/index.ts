@@ -7,7 +7,7 @@ import { EnvManager } from './sessions';
 import { createUpdater, type Updater } from './updater';
 
 /** Height of the environment bar drawn by the renderer; the tool's page is shown below it. */
-const BAR_HEIGHT = 44;
+const BAR_HEIGHT = 40;
 
 let win: BrowserWindow | undefined;
 let manager: EnvManager;
@@ -139,6 +139,7 @@ function registerIpc() {
   ipcMain.handle('env:mfa', (_e, env: string, code: string) => manager.session(env).submitMfa(code));
   ipcMain.handle('env:passphrase', (_e, env: string, pass: string) => manager.submitPassphrase(env, pass));
   ipcMain.handle('env:renew', (_e, env: string) => manager.session(env).renew());
+  ipcMain.handle('tool:reconnect', (_e, env: string) => manager.session(env).reconnectTool(manager.activeTool));
   ipcMain.handle('env:cancel', (_e, env: string) => manager.session(env).cancel());
   ipcMain.handle('env:disconnect', (_e, env: string) => manager.session(env).disconnect());
   ipcMain.handle('tool:set', (_e, tool: ToolKind) => manager.setTool(tool));

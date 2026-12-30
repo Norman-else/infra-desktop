@@ -123,6 +123,10 @@ export class RadarTool implements Tool {
     if (this.radar === radar && healthy(this)) this.ctx.emit('reload-view');
   }
 
+  async reconnect(): Promise<void> {
+    await this.onCredentialsRenewed();
+  }
+
   /** Ask radar whether it can actually reach the cluster; credentials being valid doesn't mean it can. */
   private async checkHealth(): Promise<void> {
     clearTimeout(this.healthTimer);

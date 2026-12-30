@@ -1,4 +1,5 @@
 import type { AppState, EnvState, RadarDesktopApi, RadarVersion, ToolKind, VaultVersion } from '../shared/types';
+import { barEnvColor, esc, formatRemaining, renderBarHtml, TOOL_NAMES } from './bar';
 
 declare global {
   interface Window { radarDesktop: RadarDesktopApi }
@@ -23,23 +24,13 @@ let renderedOverlayKey = '';
 const MIN_CHECKING_MS = 800;
 let vaultCheckShownUntil = 0;
 
-const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const activeEnv = (): EnvState | undefined => state.envs.find((e) => e.name === state.active);
 const isMac = navigator.platform.toLowerCase().includes('mac');
 // Ctrl+K is radar's own search, so the switcher uses Ctrl+Shift+E.
 const shortcut = isMac ? '⇧⌘E' : 'Ctrl+Shift+E';
 
-function remaining(ms?: number): string | undefined {
-  if (!ms) return undefined;
-  const min = Math.round((ms - Date.now()) / 60_000);
-  if (min <= 0) return 'expired';
-  if (min < 60) return `${min} min`;
-  return `${Math.floor(min / 60)} h ${min % 60} min`;
-}
-
 /** The tool shown in the window. */
 const activeTool = (): ToolKind => state.activeTool;
-const TOOL_NAMES: Record<ToolKind, string> = { radar: 'Radar', vault: 'Vault' };
 
 /** Health pill of the shown tool: what its own status check reports. */
 function healthText(e: EnvState): { text: string; cls: string; title?: string } {
@@ -56,7 +47,7 @@ function statusText(e: EnvState): { text: string; cls: string; title?: string } 
   if (e.prompt === 'passphrase') return { text: 'Waiting for password', cls: 'bad' };
   switch (e.status) {
     case 'ready': {
-      const r = remaining(e.credsExpiresAt);
+      const r = formatRemaining(e.credsExpiresAt);
       const tool = e.tools[activeTool()];
       if (tool.status === 'error') return { text: `⚠ ${TOOL_NAMES[activeTool()]} failed`, cls: 'bad', title: tool.message };
       if (tool.status === 'starting') return { text: 'Starting…', cls: '' };
@@ -75,54 +66,11 @@ function statusText(e: EnvState): { text: string; cls: string; title?: string } 
 
 // ---------------------------------------------------------------- bar
 
-function updateHtml(): string {
-  const u = state.update;
-  if (u.status === 'ready') return `<button class="update-btn" data-act="install-update">⬆ v${esc(u.version ?? '')} ready · Restart to update</button>`;
-  if (u.status === 'downloading') return `<span class="meta">⬇ Downloading update ${u.progress ?? 0}%</span>`;
-  return '';
-}
-
-/** `Radar | Vault` segmented control; an unavailable tool is disabled with its reason as tooltip. */
-function toolSwitchHtml(): string {
-  const avail = activeEnv()?.tools ?? state.envs[0]?.tools;
-  const seg = (kind: ToolKind, key: string) => {
-    const a = avail?.[kind];
-    const off = a && !a.available;
-    const title = off ? a.reason ?? '' : `${TOOL_NAMES[kind]} (${isMac ? '⇧⌘' : 'Ctrl+Shift+'}${key})`;
-    return `<button class="seg ${activeTool() === kind ? 'on' : ''}" data-tool="${kind}" ${off ? 'disabled' : ''} title="${esc(title)}">${TOOL_NAMES[kind]}</button>`;
-  };
-  return `<span class="tool-switch">${seg('radar', 'R')}${seg('vault', 'V')}</span>`;
-}
-
-function gearHtml(): string {
-  const dot = state.update.status === 'ready' || state.radar.status === 'outdated' || state.problems.length ? '<span class="dot"></span>' : '';
-  return `<button class="gear-btn ${appMenuOpen ? 'open' : ''}" data-act="app-menu" title="Settings and updates">⚙${dot}</button>`;
-}
-
 function renderBar() {
   const e = activeEnv();
-  bar.style.setProperty('--env', e ? e.color : '#50525a');
-  if (!e) {
-    bar.innerHTML = `<span class="env-name">Not connected</span><span class="cluster">Choose an environment</span><span class="spacer"></span>${updateHtml()}${toolSwitchHtml()}
-      <button class="switch-btn" data-act="menu">Switch environment ▾<span class="kbd">${shortcut}</span></button>${gearHtml()}`;
-    return;
-  }
-  const r = remaining(e.credsExpiresAt);
-  let meta = '';
-  if (e.status === 'ready') {
-    // The tool's own health first: valid AWS credentials don't mean it can reach what it manages.
-    const c = healthText(e);
-    meta = e.tools[activeTool()].status === 'ready' ? `<span class="health ${c.cls}" title="${esc(c.title ?? '')}">${esc(c.text)}</span>` : '';
-    if (r === 'expired') meta += `<button class="warn-btn" data-act="renew">⚠ AWS credentials expired · Enter MFA</button>`;
-    else if (e.renewNeedsMfa) meta += `<button class="warn-btn" data-act="renew">⚠ AWS credentials expire in ${r} · Enter MFA to renew</button>`;
-    else if (r) meta += `<span class="meta">AWS credentials: ${r} left</span>`;
-    if (e.message) meta += `<span class="meta" title="${esc(e.message)}">⚠ Renewal failed</span>`;
-  } else {
-    meta = `<span class="meta">${esc(statusText(e).text)}</span>`;
-  }
-  bar.innerHTML = `<span class="env-name"><span class="pulse"></span>${esc(e.label)}</span>
-    <span class="cluster">${esc(e.clusterName)}</span><span class="spacer"></span>${meta}${updateHtml()}${toolSwitchHtml()}
-    <button class="switch-btn" data-act="menu">Switch environment ${menuOpen ? '▴' : '▾'}<span class="kbd">${shortcut}</span></button>${gearHtml()}`;
+  bar.style.setProperty('--env', barEnvColor(state));
+  bar.classList.toggle('idle', !e);
+  bar.innerHTML = renderBarHtml(state, { menuOpen, appMenuOpen, shortcut, isMac });
 }
 
 bar.addEventListener('click', (ev) => {
@@ -132,6 +80,7 @@ bar.addEventListener('click', (ev) => {
   if (act === 'menu') toggleMenu();
   if (act === 'app-menu') toggleAppMenu();
   if (act === 'renew' && state.active) void api.renew(state.active);
+  if (act === 'reconnect-tool' && state.active) void api.reconnectTool(state.active);
   if (act === 'install-update') void api.installUpdate();
 });
 
@@ -277,13 +226,13 @@ function toolsSummary(e: EnvState): { text: string; cls: string; title?: string 
       details.push(`${name}: ${t.health.detail ?? t.health.text}`);
     } else if (t.status === 'ready') parts.push(`${name} ✓`);
   }
-  const left = remaining(e.credsExpiresAt);
+  const left = formatRemaining(e.credsExpiresAt);
   if (left) details.push(`AWS credentials: ${left} left`);
   return { text: parts.join(' · '), cls: bad ? 'bad' : 'ok', title: details.join('\n') };
 }
 
 function menuHtml() {
-  return `<div class="menu">${state.envs
+  return `<div class="menu env-menu">${state.envs
     .map((e, i) => {
       const st = toolsSummary(e);
       const cur = e.name === state.active;
@@ -314,7 +263,12 @@ function appMenuHtml() {
         })
         .join('')}<div class="sep"></div>`
     : '';
-  return `<div class="menu app-menu">${problems}${mcp}
+  const cur = activeEnv();
+  const reconnect =
+    cur?.status === 'ready' && cur.tools[activeTool()].status === 'ready'
+      ? `<div class="item" data-act="reconnect-tool">${activeTool() === 'vault' ? 'Re-login Vault' : 'Reconnect Radar'}</div><div class="sep"></div>`
+      : '';
+  return `<div class="menu app-menu">${problems}${reconnect}${mcp}
     <div class="item" data-act="settings">Open settings file</div>
     <div class="item" data-act="reload">Reload config</div>
     <div class="sep"></div>
@@ -427,7 +381,7 @@ async function renderOverlay() {
   const key = pe
     ? `prompt:${pe.name}:${pe.prompt}:${pe.promptError ?? ''}`
     : appMenuOpen
-      ? `app:${JSON.stringify(state.update)}:${JSON.stringify(state.vault)}:${JSON.stringify(state.radar)}:${Date.now() < vaultCheckShownUntil}:${state.activeTool}:${state.problems.join('|')}:${state.envs.filter((e) => e.tools.radar.status === 'ready').map((e) => e.name + e.port).join()}`
+      ? `app:${state.active ?? ''}:${activeEnv()?.status ?? ''}:${activeEnv()?.tools[activeTool()].status ?? ''}:${JSON.stringify(state.update)}:${JSON.stringify(state.vault)}:${JSON.stringify(state.radar)}:${Date.now() < vaultCheckShownUntil}:${state.activeTool}:${state.problems.join('|')}:${state.envs.filter((e) => e.tools.radar.status === 'ready').map((e) => e.name + e.port).join()}`
       : `menu:${menuFocus}:${JSON.stringify(state.envs.map(toolsSummary))}:${state.active}`;
   if (key === renderedOverlayKey) return;
   renderedOverlayKey = key;
@@ -453,6 +407,7 @@ overlayContent.addEventListener('click', (ev) => {
   if (act === 'cancel') return void (state.active && api.cancel(state.active));
   if (act === 'settings') return void (closeMenus(), api.openSettings());
   if (act === 'reload') return void (closeMenus(), api.reloadConfig());
+  if (act === 'reconnect-tool') return void (closeMenus(), state.active && api.reconnectTool(state.active));
   if (act === 'check-update') return void api.checkUpdate();
   if (act === 'check-vault-update') {
     vaultCheckShownUntil = Date.now() + MIN_CHECKING_MS;
